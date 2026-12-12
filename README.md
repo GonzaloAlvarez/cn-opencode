@@ -114,7 +114,7 @@ the Mac (`~/.local/share/opencode`, `~/.config/opencode`) and are not this stack
 
 | Row | Decision |
 |---|---|
-| LAN DNS / LAN ingress / dynacat | **Skipped on purpose.** Tailnet-only: no Technitium or pfSense record, no `home.kaiser.lan` entry. On the LAN the name falls to the public wildcard and `traefik-public` answers 404. |
+| LAN DNS / LAN ingress / dynacat | **Skipped on purpose.** Tailnet-only: no Technitium or pfSense record, no `home.kaiser.lan` entry. Off the tailnet the name does not resolve (checked on the LAN and at a public resolver, 2026-12-12), and the VPS's public listener answers 404 for it. |
 | Tailnet ingress | `consul-register` → `traefik-lab`; the LE wildcard already covers one label. |
 | Policy | None needed: the node is `tag:svc`; `tag:infra → tag:svc:*` and `gonzaloab → tag:svc:*` exist. |
 | Authentication | OpenCode's own: HTTP Basic with the server password, or the session a pairing link grants. No Authentik forward-auth: the phone app and the web UI call the server's API, and a browser gate in front of an API client breaks it. See [Who can reach it](#who-can-reach-it). |
