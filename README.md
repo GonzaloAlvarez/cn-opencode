@@ -67,8 +67,11 @@ phone (tailnet) ──https──▶ traefik-lab (VPS, LE wildcard)
   network namespace (every Docker Desktop restart).
 - **Login agent** `lab.gn.cn-opencode.docker` (`~/Library/LaunchAgents`, `RunAtLoad`,
   `open -g -a Docker`): Docker Desktop starts when the operator signs in, whatever its own
-  "start at sign-in" setting says. With FileVault there is no earlier moment: nothing runs before
-  the disk is unlocked.
+  "start at sign-in" setting says. That setting cannot be relied on from a script: writing
+  `"AutoStart": true` into Docker Desktop's `settings-store.json` changes the checkbox but macOS
+  keeps Docker's login item disabled (`sfltool dumpbtm`, klaus, 2026-12-12); only ticking it in the
+  Docker Desktop window registers it. With FileVault there is no earlier moment than sign-in:
+  nothing runs before the disk is unlocked.
 
 ## First install
 

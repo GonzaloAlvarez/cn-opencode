@@ -84,8 +84,9 @@ server_code() { curl -s -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$O
 
 # ── login agent: Docker Desktop at sign-in ───────────────────────────────────
 # The stack only exists while Docker Desktop runs, and Docker Desktop's own "start at
-# sign-in" setting is off by default and easy to lose. A RunAtLoad agent that opens the app
-# does not depend on it. Opening an app that already runs is a no-op.
+# sign-in" setting is off by default; setting AutoStart in its settings-store.json does not
+# register the login item with macOS (seen on klaus, 2026-12-12). A RunAtLoad agent that
+# opens the app does not depend on it. Opening an app that already runs is a no-op.
 agent_install() {
   mkdir -p "$(dirname "$PLIST")"
   cat > "$PLIST" <<PLIST
