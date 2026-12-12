@@ -140,7 +140,10 @@ services:
         }
         JSON
           )
-          curl -sf -X PUT "$$CONSUL_ADDR/v1/agent/service/register" \
+          # Bounded on purpose: a connection opened before tailscale0 exists is bound to
+          # the bridge address and can never complete; without a limit it would sit in
+          # the kernel's SYN retries for two minutes before the loop got another turn.
+          curl -sf --connect-timeout 5 -m 15 -X PUT "$$CONSUL_ADDR/v1/agent/service/register" \
                -H "Content-Type: application/json" -d "$$PAYLOAD" >/dev/null
         }
         # Probe, then (re-)register every 60 s. While the server is down or Consul is out of

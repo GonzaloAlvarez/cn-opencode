@@ -172,7 +172,7 @@ status() {
     echo "  proxy      : does NOT reach the Mac's server (HTTP ${via:-000})"
   fi
   local consul
-  consul=$("${COMPOSE[@]}" exec -T consul-register curl -fsS "http://$INFRA_VPS_TAILNET_IP:8500/v1/health/checks/opencode-$INSTANCE" 2>/dev/null \
+  consul=$("${COMPOSE[@]}" exec -T consul-register curl -fsS -m 8 "http://$INFRA_VPS_TAILNET_IP:8500/v1/health/checks/opencode-$INSTANCE" 2>/dev/null \
     | python3 -I -c 'import json,sys; c=json.load(sys.stdin); print(", ".join(x["Status"] for x in c) or "not registered")' 2>/dev/null || true)
   echo "  consul     : ${consul:-unreachable}"
 }
@@ -208,20 +208,17 @@ up() {
   "${COMPOSE[@]}" up -d
 
   say "waiting for the tailscale sidecar…"
-  local backend=""
-  for _ in $(seq 1 30); do
+  # Until the node is Running (a stored identity or a preauth key gets there by itself) or
+  # the sidecar asks for a login; the AuthURL appears a few seconds after NeedsLogin.
+  local backend="" login=""
+  for _ in $(seq 1 45); do
     backend=$(ts_field "d['BackendState']")
-    [ -n "$backend" ] && break
+    [ "$backend" = Running ] && break
+    login=$(ts_field "d.get('AuthURL') or ''")
+    [ -n "$login" ] && break
     sleep 1
   done
   if [ "$backend" != Running ]; then
-    # the AuthURL appears a few seconds after BackendState flips to NeedsLogin
-    local login=""
-    for _ in $(seq 1 20); do
-      login=$(ts_field "d.get('AuthURL') or ''")
-      [ -n "$login" ] && break
-      sleep 1
-    done
     [ -n "$login" ] || login=$("${COMPOSE[@]}" logs --no-color ts-opencode 2>/dev/null | grep -oE 'https://[^ ]+/register/[A-Za-z0-9_-]+' | tail -1 || true)
     echo
     say "LOGIN NEEDED — open this URL (Google OIDC, the operator account) to register '$name' as tag:svc:"
