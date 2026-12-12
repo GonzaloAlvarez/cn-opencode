@@ -1,0 +1,235 @@
+# cn-opencode — the OpenCode background server of an operator Mac, published to the tailnet
+# as https://<INSTANCE>.lab.gn.al through the VPS traefik-lab (Consul registration). The
+# OpenCode web UI and the OpenCode phone app are the clients. No LAN side, no published
+# ports, and the Mac itself does not have to be a tailnet member.
+#
+# Why this shape (the README has the runbook):
+#   * OpenCode runs on the Mac, not in a container: its server (`opencode serve --service`,
+#     started by the first `opencode` on the Mac) listens on the Mac's loopback only and keeps
+#     doing so. Docker Desktop lets a container reach that loopback port as
+#     host.docker.internal, so `proxy` (a socat in the sidecar's namespace) is the whole
+#     bridge: tailnet :${OPENCODE_PORT} -> Mac 127.0.0.1:${OPENCODE_PORT}.
+#   * ts-opencode is the tailnet identity (cn-collie posture). No TS_AUTHKEY -> the sidecar
+#     prints the Headscale login URL; --advertise-tags=tag:svc makes the node tagged at login
+#     so traefik-lab (ACL tag:infra -> tag:svc:*) may reach it.
+#   * No Authentik gate: the phone app and the web UI talk to the server's API, which has its
+#     own login (HTTP Basic / pairing links from `opencode pair --url`). A browser gate in
+#     front of an API client would break it.
+#   * consul-register registers the route only while the OpenCode server answers, and Consul
+#     drops it two minutes after it stops answering: the Glance "OpenCode connections" list
+#     is the set of servers that can be used right now.
+#   * Every image comes from a registry and there is no Watchtower on a Mac:
+#     `./opencode.sh --update` pulls and recreates.
+services:
+  # ── Tailscale sidecar: owns the netns shared by proxy + consul-register ──
+  ts-opencode:
+    image: tailscale/tailscale:latest
+    hostname: ${INSTANCE}
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    # The dependents share this container's /etc/hosts. tailscaled takes over resolv.conf
+    # (MagicDNS), so the Mac is named here instead of through Docker's resolver.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ts_state:/var/lib/tailscale
+    environment:
+      - TS_INSTANCE=${INSTANCE}
+      - TS_LOGIN_SERVER=https://${HEADSCALE_DOMAIN}
+      # Empty -> interactive login (URL in `docker compose logs ts-opencode` and in
+      # `./opencode.sh --status`). A tagged preauth key skips the browser step.
+      - TS_AUTHKEY=${OPENCODE_AUTHKEY:-}
+    # Not containerboot: it kills `tailscale up` after 60 s when nobody completes the login,
+    # exits, and every restart mints a new node key and a new URL while the netns vanishes
+    # from under the dependents (seen on cn-collie, 2026-10-31). An interactive login needs
+    # a sidecar that WAITS: tailscaled in the background, `tailscale up` blocks until the
+    # node is authenticated (--timeout=0); once authenticated the state volume makes later
+    # `up` calls a no-op.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        mkdir -p /var/run/tailscale
+        tailscaled --statedir=/var/lib/tailscale --state=/var/lib/tailscale/tailscaled.state \
+                   --socket=/var/run/tailscale/tailscaled.sock --tun=tailscale0 &
+        TAILSCALED=$$!
+        trap 'kill $$TAILSCALED 2>/dev/null' TERM INT
+        until [ -S /var/run/tailscale/tailscaled.sock ]; do sleep 0.5; done
+        # A tagged preauth key already carries tag:svc, and Headscale 0.29 REJECTS a node
+        # that also requests it ("requested tags [tag:svc] are invalid or not permitted",
+        # cn-collie on klaus, 2026-11-12). Only the interactive login asks for the tag.
+        if [ -n "$$TS_AUTHKEY" ]; then
+          tailscale up --login-server="$$TS_LOGIN_SERVER" --hostname="$$TS_INSTANCE" \
+                       --accept-dns=true --timeout=0 --authkey="$$TS_AUTHKEY"
+        else
+          tailscale up --login-server="$$TS_LOGIN_SERVER" --hostname="$$TS_INSTANCE" \
+                       --advertise-tags=tag:svc --accept-dns=true --timeout=0
+        fi
+        echo "boot: tailscale up done — node $$TS_INSTANCE is on the tailnet"
+        wait $$TAILSCALED
+    healthcheck:
+      test: ["CMD-SHELL", "tailscale ip --4 >/dev/null 2>&1"]
+      interval: 10s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  # ── proxy: tailnet port -> the OpenCode server on the Mac's loopback ──
+  # Raw TCP, so the web UI's event streams and WebSockets pass untouched; `fork` gives every
+  # connection its own process. It listens inside the sidecar's namespace only (traefik-lab
+  # and Consul connect to the tailnet address); nothing is published on the Mac. When the
+  # OpenCode server is not running, connections are refused and consul-register stays quiet.
+  proxy:
+    image: alpine/socat:1.8.1.1
+    network_mode: "service:ts-opencode"
+    # service_started, not service_healthy: the sidecar is unhealthy until the operator
+    # finishes the interactive login, and the dependents only need its netns to exist.
+    depends_on:
+      ts-opencode:
+        condition: service_started
+    command:
+      - TCP-LISTEN:${OPENCODE_PORT},fork,reuseaddr
+      - TCP:host.docker.internal:${OPENCODE_PORT}
+    restart: unless-stopped
+
+  # ── Consul self-registration: makes <INSTANCE>.lab.gn.al routable via traefik-lab ──
+  # The `opencode` tag is what the Glance "OpenCode connections" widget filters on. The
+  # check is HTTP on `/` (the web UI shell, served without credentials), so "passing" means
+  # the OpenCode server on the Mac answered through the proxy, not just that a port is open.
+  # Unlike cn-collie, the application lives outside the stack and may be down while the
+  # stack is up: the loop registers only after the same probe succeeded from in here, so a
+  # stopped server is deregistered by Consul after two minutes and stays off the list.
+  consul-register:
+    image: curlimages/curl:8.8.0
+    network_mode: "service:ts-opencode"
+    environment:
+      - CONSUL_ADDR=http://${INFRA_VPS_TAILNET_IP}:8500
+      - INSTANCE=${INSTANCE}
+      - TAILNET_HOST=${INSTANCE}.${TAILNET_DOMAIN}
+      - LAB_DOMAIN=${LAB_DOMAIN}
+      - PORT=${OPENCODE_PORT}
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        NAME="opencode-$$INSTANCE"
+        probe() { curl -sf -m 5 -o /dev/null "http://127.0.0.1:$$PORT/"; }
+        register() {
+          PAYLOAD=$$(cat <<JSON
+        {
+          "Name": "$$NAME",
+          "ID": "$$NAME",
+          "Address": "$$TAILNET_HOST",
+          "Port": $$PORT,
+          "Tags": [
+            "opencode",
+            "traefik.enable=true",
+            "traefik.http.routers.$$NAME.rule=Host(\`$$INSTANCE.$$LAB_DOMAIN\`)",
+            "traefik.http.routers.$$NAME.entrypoints=websecure",
+            "traefik.http.routers.$$NAME.tls=true",
+            "traefik.http.routers.$$NAME.tls.certresolver=dns"
+          ],
+          "Check": {
+            "HTTP": "http://$$TAILNET_HOST:$$PORT/",
+            "Interval": "15s",
+            "Timeout": "5s",
+            "DeregisterCriticalServiceAfter": "2m"
+          }
+        }
+        JSON
+          )
+          curl -sf -X PUT "$$CONSUL_ADDR/v1/agent/service/register" \
+               -H "Content-Type: application/json" -d "$$PAYLOAD" >/dev/null
+        }
+        # Probe, then (re-)register every 60 s. While the server is down or Consul is out of
+        # reach, retry every 10 s so the route appears within seconds of `opencode` starting
+        # or of the interactive login. Only state changes are logged.
+        state=""
+        note() { [ "$$state" = "$$1" ] || { state=$$1; echo "$$2"; }; }
+        while true; do
+          if ! probe; then
+            note down "OpenCode server not answering on the Mac (127.0.0.1:$$PORT) — not registered"
+            sleep 10
+          elif register; then
+            note up "registered $$NAME ($$INSTANCE.$$LAB_DOMAIN -> $$TAILNET_HOST:$$PORT)"
+            sleep 60
+          else
+            note noconsul "FAILED to register $$NAME (node not on the tailnet yet?)"
+            sleep 10
+          fi
+        done
+    depends_on:
+      ts-opencode:
+        condition: service_started
+      proxy:
+        condition: service_started
+    restart: unless-stopped
+
+  # ── ts-opencode watchdog: force-recreate dependents on netns drift ──
+  # Same shape as cn-collie's watchdog: compares each dependent's
+  # HostConfig.NetworkMode ("container:<id>") against ts-opencode's current container
+  # ID; drift (or non-running status) must persist for 3 polls (~30s) before acting so
+  # it never races a legitimate compose-up. Matters here because a Docker Desktop
+  # restart brings the sidecar back under a new netns.
+  ts-opencode-watchdog:
+    image: docker:cli
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${PWD}:${PWD}
+    working_dir: ${PWD}
+    command:
+      - /bin/sh
+      - -c
+      - |
+        until apk add --no-cache docker-cli-compose >/dev/null 2>&1; do echo "[watchdog] waiting for network to install docker-cli-compose"; sleep 5; done
+        DEPS="proxy consul-register"
+        ACTION_THRESHOLD=3
+        ACTION_COUNT=0
+        echo "[watchdog] ready, polling dependents every 10s ($$DEPS), drift threshold $$ACTION_THRESHOLD polls"
+        while true; do
+          TS_ID=$$(docker inspect cn-opencode-ts-opencode-1 --format "{{.Id}}" 2>/dev/null || true)
+          if [ -n "$$TS_ID" ]; then
+            NEED_RECREATE=""
+            NEED_START=""
+            for dep in $$DEPS; do
+              INFO=$$(docker inspect cn-opencode-$$dep-1 --format "{{.HostConfig.NetworkMode}} {{.State.Status}}" 2>/dev/null || true)
+              [ -n "$$INFO" ] || continue
+              DEP_NM=$$(echo "$$INFO" | awk "{print \$$1}")
+              DEP_STATUS=$$(echo "$$INFO" | awk "{print \$$2}")
+              DEP_TARGET=$${DEP_NM#container:}
+              if [ "$$DEP_TARGET" != "$$TS_ID" ]; then
+                NEED_RECREATE="$$NEED_RECREATE $$dep"
+              elif [ "$$DEP_STATUS" != "running" ]; then
+                NEED_START="$$NEED_START $$dep"
+              fi
+            done
+            if [ -n "$$NEED_RECREATE" ] || [ -n "$$NEED_START" ]; then
+              ACTION_COUNT=$$((ACTION_COUNT + 1))
+              if [ "$$ACTION_COUNT" -ge "$$ACTION_THRESHOLD" ]; then
+                if [ -n "$$NEED_RECREATE" ]; then
+                  echo "[watchdog] persistent drift on:$$NEED_RECREATE -- recreating"
+                  docker compose -p cn-opencode up -d --force-recreate --no-deps $$NEED_RECREATE \
+                    && echo "[watchdog] recreate OK" || echo "[watchdog] recreate FAILED"
+                fi
+                if [ -n "$$NEED_START" ]; then
+                  echo "[watchdog] persistent stopped on:$$NEED_START -- starting"
+                  docker compose -p cn-opencode start $$NEED_START \
+                    && echo "[watchdog] start OK" || echo "[watchdog] start FAILED"
+                fi
+                ACTION_COUNT=0
+              else
+                echo "[watchdog] action pending (drift:$$NEED_RECREATE start:$$NEED_START count=$$ACTION_COUNT/$$ACTION_THRESHOLD)"
+              fi
+            else
+              ACTION_COUNT=0
+            fi
+          fi
+          sleep 10
+        done
+    restart: unless-stopped
+
+volumes:
+  # Tailnet identity: losing it leaks a stale node in Headscale (delete it by hand).
+  ts_state:
